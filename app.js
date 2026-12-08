@@ -1,6 +1,6 @@
 'use strict';
 /* Stash — budget mensuel. Données stockées uniquement sur l'appareil (localStorage). */
-var KEY = 'stash.v1', VERSION = '1.6';
+var KEY = 'stash.v1', VERSION = '1.7';
 
 /* ---------- calculs (purs) ---------- */
 function r2(n){ return Math.round((n + Number.EPSILON) * 100) / 100; }
@@ -22,20 +22,33 @@ function dayDiff(a, b){
 }
 function inP(t, p){ return t.date >= p.start && (!p.end || t.date < p.end); }
 function txP(S, p){ return S.tx.filter(function(t){ return inP(t, p); }); }
-function balAt(S, d){ // solde du compte au début du jour d
-  var a = S.anchor; if (!a) return 0;
+function isTr(t){ return t.w === 'tr'; } // dépense payée avec la carte ticket resto : elle ne touche pas le compte courant
+/* Solde au début du jour d, à partir d'un point de référence (a) et de mouvements datés (signe déjà appliqué). */
+function walk(a, mv, d){
+  if (!a) return 0;
   var s = a.amount;
-  S.tx.forEach(function(t){
-    if (d > a.date){ if (t.date >= a.date && t.date < d) s += sgn(t); }
-    else if (d < a.date){ if (t.date >= d && t.date < a.date) s -= sgn(t); }
+  mv.forEach(function(m){
+    if (d > a.date){ if (m.date >= a.date && m.date < d) s += m.v; }
+    else if (d < a.date){ if (m.date >= d && m.date < a.date) s -= m.v; }
   });
   return r2(s);
 }
+function balAt(S, d){ // solde du compte courant au début du jour d
+  return walk(S.anchor, S.tx.filter(function(t){ return !isTr(t); }).map(function(t){ return { date: t.date, v: sgn(t) }; }), d);
+}
+/* Ticket resto : un porte-monnaie à part. Les recharges l'augmentent, les dépenses payées en ticket resto le diminuent. */
+function trMoves(S){
+  if (!S.tr) return [];
+  return S.tr.rech.map(function(x){ return { date: x.date, v: x.amt }; })
+    .concat(S.tx.filter(isTr).map(function(t){ return { date: t.date, v: -t.amt }; }));
+}
+function trBalAt(S, d){ return S.tr ? walk(S.tr.anchor, trMoves(S), d) : 0; }
 function opener(S){ return S.cats.filter(function(c){ return c.type === 'rev' && c.opens; })[0] || null; }
 /* Les « mois » de l'appli. Sans revenu déclencheur : mois calendaires. Avec : un mois démarre à chaque encaissement de ce revenu. */
 function periods(S, today){
   var op = opener(S), out = [], first = S.anchor ? S.anchor.date : today, i;
   S.tx.forEach(function(t){ if (t.date < first) first = t.date; });
+  if (S.tr) S.tr.rech.forEach(function(x){ if (x.date < first) first = x.date; });
   if (op){
     var b = [first], last = null;
     S.tx.filter(function(t){ return t.cat === op.id; }).map(function(t){ return t.date; }).sort().forEach(function(d){
@@ -53,25 +66,36 @@ function curIndex(ps, today){
   for (var i = ps.length - 1; i >= 0; i--) if (ps[i].start <= today && (!ps[i].end || today < ps[i].end)) return i;
   return today < ps[0].start ? 0 : ps.length - 1;
 }
+/* Chiffres d'un mois. Le ticket resto compte comme un second porte-monnaie :
+   - revenus et dépenses incluent les recharges et les paiements en ticket resto (dont trIn / trOut), donc « épargné » = revenus − dépenses ;
+   - le solde du compte courant (start, bal, proj) n'en tient jamais compte ;
+   - pour la fin de mois estimée, le reste à dépenser des catégories payables en ticket resto est d'abord couvert par le solde ticket resto. */
 function stats(S, p){
-  var dep = 0, rev = 0, ep = 0, by = {}, n = {};
+  var dep = 0, rev = 0, ep = 0, by = {}, n = {}, byTr = {}, trOut = 0, trIn = 0;
   txP(S, p).forEach(function(t){
     if (t.type === 'rev') rev += t.amt; else if (t.type === 'ep') ep += t.amt; else dep += t.amt;
+    if (isTr(t)){ trOut += t.amt; byTr[t.cat] = (byTr[t.cat] || 0) + t.amt; }
     by[t.cat] = (by[t.cat] || 0) + t.amt; n[t.cat] = (n[t.cat] || 0) + 1;
   });
-  var pDep = 0, pRev = 0, pEp = 0, resteDep = 0, resteRev = 0, resteFixe = 0, resteEp = 0;
+  var tr = S.tr;
+  if (tr) tr.rech.forEach(function(x){ if (inP(x, p)) trIn += x.amt; });
+  var pDep = 0, pRev = 0, pEp = 0, resteDep = 0, resteRev = 0, resteFixe = 0, resteEp = 0, resteTrCats = 0;
   S.cats.forEach(function(c){
     var real = by[c.id] || 0;
     var reste = c.fixed ? (n[c.id] ? 0 : c.plan) : Math.max(0, c.plan - real);
     if (c.type === 'rev'){ pRev += c.plan; resteRev += reste; }
     else if (c.type === 'ep'){ pEp += c.plan; resteEp += reste; }
-    else { pDep += c.plan; resteDep += reste; if (c.fixed) resteFixe += reste; }
+    else { pDep += c.plan; resteDep += reste; if (c.fixed) resteFixe += reste; if (tr && tr.cats.indexOf(c.id) >= 0) resteTrCats += reste; }
   });
-  var start = balAt(S, p.start);
-  return { dep: r2(dep), rev: r2(rev), by: by, n: n, pDep: r2(pDep), pRev: r2(pRev), start: start,
-    ep: r2(ep), pEp: r2(pEp), resteEp: r2(resteEp),
-    saved: r2(rev - dep), bal: r2(start + rev - dep - ep), resteDep: r2(resteDep), resteRev: r2(resteRev),
-    resteFixe: r2(resteFixe), proj: r2(start + rev - dep - ep - resteDep - resteEp + resteRev) };
+  if (tr) pRev += tr.plan;
+  var start = balAt(S, p.start), bal = r2(start + rev - (dep - trOut) - ep);
+  var trStart = trBalAt(S, p.start), trBal = r2(trStart + trIn - trOut);
+  var trAvail = Math.max(0, trBal + (tr && tr.plan > 0 && !trIn ? tr.plan : 0)); // recharge habituelle pas encore reçue ce mois-ci
+  var trCover = Math.min(trAvail, resteTrCats);
+  return { dep: r2(dep), rev: r2(rev + trIn), by: by, n: n, byTr: byTr, pDep: r2(pDep), pRev: r2(pRev), start: start,
+    ep: r2(ep), pEp: r2(pEp), resteEp: r2(resteEp), trIn: r2(trIn), trOut: r2(trOut), trStart: trStart, trBal: trBal,
+    saved: r2(rev + trIn - dep), bal: bal, resteDep: r2(resteDep), resteRev: r2(resteRev),
+    resteFixe: r2(resteFixe), proj: r2(bal - (resteDep - trCover) - resteEp + resteRev) };
 }
 /* Saisie automatique : une catégorie fixe avec un jour du mois (c.auto) est enregistrée toute seule quand ce jour est atteint.
    L'appli ne tourne pas en arrière-plan : le rattrapage se fait à l'ouverture, avec la bonne date. Renvoie le nombre d'opérations ajoutées. */
@@ -134,7 +158,15 @@ function normalize(o){
     c.box = !!c.box && c.type === 'dep'; if (c.box){ c.fixed = false; c.auto = 0; } c.apart = !!c.apart && c.box;
   });
   if (!(o.v >= 2)) migrate2(o);
-  o.tx.forEach(function(t){ t.amt = r2(+t.amt); if (!t.id) t.id = uid(); if (t.type !== 'rev' && t.type !== 'ep') t.type = 'dep'; });
+  o.tx.forEach(function(t){ t.amt = r2(+t.amt); if (!t.id) t.id = uid(); if (t.type !== 'rev' && t.type !== 'ep') t.type = 'dep'; if (t.w !== 'tr' || t.type !== 'dep') delete t.w; });
+  var tr = o.tr;
+  if (tr && typeof tr === 'object' && tr.anchor && isFinite(tr.anchor.amount) && /^\d{4}-\d{2}-\d{2}$/.test(tr.anchor.date || '')){
+    tr.anchor = { date: tr.anchor.date, amount: r2(+tr.anchor.amount) };
+    tr.plan = r2(Math.max(0, +tr.plan || 0));
+    tr.rech = (Array.isArray(tr.rech) ? tr.rech : []).filter(function(x){ return x && /^\d{4}-\d{2}-\d{2}$/.test(x.date) && isFinite(x.amt); })
+      .map(function(x){ return { id: x.id || uid(), date: x.date, amt: r2(+x.amt) }; });
+    tr.cats = (Array.isArray(tr.cats) ? tr.cats : []).filter(function(id){ return o.cats.some(function(c){ return c.id === id && c.type === 'dep'; }); });
+  } else delete o.tr;
   if (!Array.isArray(o.pots)) o.pots = [];
   o.pots.forEach(function(p){ p.bal = r2(+p.bal || 0); if (!p.id) p.id = uid(); });
   if (o.anchor && !o.anchor.date && /^\d{4}-\d{2}$/.test(o.anchor.month || '')) o.anchor = { date: o.anchor.month + '-01', amount: o.anchor.amount };
@@ -143,7 +175,7 @@ function normalize(o){
 }
 function uid(){ return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
 
-if (typeof module !== 'undefined') module.exports = { r2: r2, parseAmt: parseAmt, addM: addM, balAt: balAt, periods: periods, curIndex: curIndex, dayAdd: dayAdd, dayDiff: dayDiff, stats: stats, autoRun: autoRun, defaults: defaults, validState: validState, normalize: normalize, mkey: mkey, groupOf: groupOf, moveCat: moveCat };
+if (typeof module !== 'undefined') module.exports = { r2: r2, parseAmt: parseAmt, addM: addM, balAt: balAt, trBalAt: trBalAt, periods: periods, curIndex: curIndex, dayAdd: dayAdd, dayDiff: dayDiff, stats: stats, autoRun: autoRun, defaults: defaults, validState: validState, normalize: normalize, mkey: mkey, groupOf: groupOf, moveCat: moveCat };
 
 /* ---------- interface ---------- */
 if (typeof document !== 'undefined') (function(){
@@ -208,13 +240,15 @@ if (typeof document !== 'undefined') (function(){
                        : '<div><span>Écart au budget</span><b class="' + (st.pDep - st.dep < 0 ? 'neg' : 'pos') + '">' + fmt(st.pDep - st.dep) + '</b></div>') +
       '</div></div>';
     var over = st.dep > st.pDep && st.pDep > 0;
+    var dont = function(v){ return v > 0 ? '<small class="dont">dont ' + fmt(v) + ' en ticket resto</small>' : ''; };
     h += '<div class="duo num"><div class="card"><div class="lbl">Dépenses</div><b>' + fmt(st.dep) + '</b><small>sur ' + fmt(st.pDep) + ' prévus</small>' +
-      '<div class="bar"><i class="' + (over ? 'over' : '') + '" style="width:' + pct(st.dep, st.pDep) + '%"></i></div></div>' +
+      '<div class="bar"><i class="' + (over ? 'over' : '') + '" style="width:' + pct(st.dep, st.pDep) + '%"></i></div>' + dont(st.trOut) + '</div>' +
       '<div class="card"><div class="lbl">Revenus</div><b>' + fmt(st.rev) + '</b><small>sur ' + fmt(st.pRev) + ' prévus</small>' +
-      '<div class="bar"><i class="rev" style="width:' + pct(st.rev, st.pRev) + '%"></i></div></div></div>';
+      '<div class="bar"><i class="rev" style="width:' + pct(st.rev, st.pRev) + '%"></i></div>' + dont(st.trIn) + '</div></div>';
 
     var bx = S.cats.filter(function(c){ return groupOf(c) === 'box'; });
     if (bx.length) h += '<div class="duo">' + bx.map(function(c){ return boxCard(c, st, cur); }).join('') + '</div>';
+    if (S.tr) h += trCard(st, cur);
 
     var fx = S.cats.filter(function(c){ return groupOf(c) === 'fixed'; }),
         va = S.cats.filter(function(c){ return groupOf(c) === 'budget'; }),
@@ -246,19 +280,29 @@ if (typeof document !== 'undefined') (function(){
     var h = '<div class="card box"><div class="lbl">' + esc(c.name) + '</div><b class="num">' + fmt(real) + '</b><small' + (c.plan ? ' class="num">sur ' + fmt(c.plan) + ' prévus' : '>ce mois-ci') + '</small>' +
       (c.plan ? '<div class="bar"><i class="' + (real > c.plan ? 'over' : p >= 85 ? 'warn' : '') + '" style="width:' + p + '%"></i></div>' : '');
     if (cur) h += '<div class="pay"><label class="amt-s"><input data-box="' + c.id + '" inputmode="decimal" enterkeyhint="done" placeholder="0,00" autocomplete="off" aria-label="Montant ' + esc(c.name) + '" value="' + esc(UI.boxv[c.id] || '') + '"><span>€</span></label>' +
-      '<button class="btn" data-act="box-pay" data-cat="' + c.id + '">Payer</button></div>';
+      '<button class="btn" data-act="box-pay" data-cat="' + c.id + '">Payer</button>' +
+      (trOk(c.id) ? '<button class="btn ghost tr" data-act="box-pay" data-cat="' + c.id + '" data-w="tr">Ticket resto</button>' : '') + '</div>';
     return h + '</div>';
   }
-  function boxPay(id){
+  function trOk(id){ return !!S.tr && S.tr.cats.indexOf(id) >= 0; } // cette catégorie peut se payer en ticket resto
+  function boxPay(id, w){
     var c = cat(id), el = document.querySelector('input[data-box="' + id + '"]'), a = parseAmt(el ? el.value : '');
     if (!c) return;
     if (!(a > 0)){ toast('Tape d’abord un montant'); if (el) el.focus(); return; }
-    var d = iso(new Date());
-    S.tx.push({ id: uid(), date: d, amt: a, type: 'dep', cat: c.id, note: '', pot: '' });
+    var d = iso(new Date()), t = { id: uid(), date: d, amt: a, type: 'dep', cat: c.id, note: '', pot: '' };
+    if (w === 'tr' && trOk(c.id)) t.w = 'tr';
+    S.tx.push(t);
     delete UI.boxv[id];
     if (el) el.blur();
     save(); sync({ date: d }); render();
-    toast(c.name + ' : ' + fmt(a) + ' payés');
+    toast(c.name + ' : ' + fmt(a) + (t.w ? ' en ticket resto' : ' payés'));
+  }
+  /* Carte du porte-monnaie ticket resto : son solde, ce qui est entré et sorti ce mois-ci, et le bouton Recharger. */
+  function trCard(st, cur){
+    var past = UI.i < CI;
+    return '<div class="card trc"><button class="g" data-act="tr-set"><div class="lbl">Ticket resto</div><b class="num' + (st.trBal < 0 ? ' neg' : '') + '">' + fmt(st.trBal) + '</b>' +
+      '<small class="num">' + (past ? 'solde en fin de mois' : cur ? 'solde actuel' : 'solde prévu') + (st.trIn || st.trOut ? ' · ' + (st.trIn ? '+' + fmt(st.trIn) + ' rechargés' : '') + (st.trIn && st.trOut ? ' · ' : '') + (st.trOut ? '−' + fmt(st.trOut) + ' dépensés' : '') : '') + '</small></button>' +
+      '<button class="pill tr" data-act="tr-rech">Recharger</button></div>';
   }
   function fixedRow(c, st){
     var done = !!st.n[c.id], real = r2(st.by[c.id] || 0), rev = tcls(c.type), pp = c.type === 'ep' ? pot(c.pot) : null;
@@ -275,12 +319,17 @@ if (typeof document !== 'undefined') (function(){
 
   /* --- écran Opérations --- */
   function vOps(){
-    var tx = txP(S, P()).sort(function(a, b){ return a.date === b.date ? (a.id < b.id ? 1 : -1) : (a.date < b.date ? 1 : -1); }), h = top(), day = '';
+    var p = P(), rech = S.tr ? S.tr.rech.filter(function(x){ return inP(x, p); }).map(function(x){ return { id: x.id, date: x.date, amt: x.amt, rech: true }; }) : [];
+    var tx = txP(S, p).concat(rech).sort(function(a, b){ return a.date === b.date ? (a.id < b.id ? 1 : -1) : (a.date < b.date ? 1 : -1); }), h = top(), day = '';
     if (!tx.length) return h + '<div class="card empty">Aucune opération ce mois-ci.<br>Touche le bouton + pour en ajouter une.</div>';
     tx.forEach(function(t, i){
       if (t.date !== day){ if (day) h += '</div>'; day = t.date; h += '<div class="day">' + esc(dLabel(day)) + '</div><div class="list">'; }
+      if (t.rech){
+        h += '<button class="row" data-act="rech-edit" data-id="' + t.id + '"><div class="dot tr">T</div><div class="g"><div class="t">Recharge ticket resto</div><div class="s">Ne touche pas ton compte courant</div></div><div class="a num vio">+' + fmt(t.amt) + '</div></button>';
+        return;
+      }
       var rev = t.type === 'rev', tp = t.type === 'ep' ? pot(t.pot) : null;
-      var sub = [t.note ? cname(t) : '', tp ? 'vers ' + tp.name : '', t.auto ? 'automatique' : ''].filter(Boolean).join(' · ');
+      var sub = [t.note ? cname(t) : '', tp ? 'vers ' + tp.name : '', isTr(t) ? 'ticket resto' : '', t.auto ? 'automatique' : ''].filter(Boolean).join(' · ');
       h += '<button class="row" data-act="edit" data-id="' + t.id + '"><div class="dot' + tcls(t.type) + '">' + esc(cname(t).charAt(0).toUpperCase()) + '</div><div class="g"><div class="t">' +
         esc(t.note || cname(t)) + '</div>' + (sub ? '<div class="s">' + esc(sub) + '</div>' : '') + '</div><div class="a num ' + (rev ? 'pos' : t.type === 'ep' ? 'amb' : '') + '">' + (rev ? '+' : '−') + fmt(t.amt) + '</div></button>';
     });
@@ -291,10 +340,11 @@ if (typeof document !== 'undefined') (function(){
   function vBilan(){
     var ms = [], i, max = 1, tot = 0;
     for (i = Math.max(0, CI - 5); i <= CI; i++){ var s = stats(S, PS[i]); ms.push({ i: i, p: PS[i], s: s }); max = Math.max(max, s.dep, s.rev); tot += s.saved; }
-    var cur = stats(S, PS[CI]), pots = S.pots.reduce(function(a, p){ return a + p.bal; }, 0);
+    var cur = stats(S, PS[CI]), pots = S.pots.reduce(function(a, p){ return a + p.bal; }, 0), trb = S.tr ? cur.trBal : 0;
     var h = '<div class="top"><div class="month"><h1 style="text-align:left;min-width:0;padding-left:4px">Bilan</h1></div></div>';
-    h += '<div class="card hero"><div class="lbl">Économies totales</div><div class="big num">' + fmt(cur.bal + pots) + '</div><div class="trio num" style="grid-template-columns:1fr 1fr">' +
-      '<div><span>Compte courant</span><b>' + fmt(cur.bal) + '</b></div><div><span>Épargne placée</span><b>' + fmt(pots) + '</b></div></div></div>';
+    h += '<div class="card hero"><div class="lbl">Économies totales</div><div class="big num">' + fmt(r2(cur.bal + pots + trb)) + '</div><div class="trio num"' + (S.tr ? '' : ' style="grid-template-columns:1fr 1fr"') + '>' +
+      '<div><span>Compte courant</span><b>' + fmt(cur.bal) + '</b></div><div><span>Épargne placée</span><b>' + fmt(pots) + '</b></div>' +
+      (S.tr ? '<div><span>Ticket resto</span><b>' + fmt(trb) + '</b></div>' : '') + '</div></div>';
     h += '<div class="card"><div class="lbl">6 derniers mois</div><div class="chart">' + ms.map(function(x){
       return '<div class="c' + (x.i === CI ? ' cur' : '') + '"><div class="bars"><i class="r" style="height:' + Math.round(x.s.rev / max * 100) + '%"></i><i class="d" style="height:' + Math.round(x.s.dep / max * 100) + '%"></i></div><span>' + esc(pLabel(x.p, true)) + '</span></div>';
     }).join('') + '</div><div class="leg"><span><i style="background:var(--blue)"></i>Revenus</span><span><i style="background:var(--acc)"></i>Dépenses</span></div></div>';
@@ -303,8 +353,9 @@ if (typeof document !== 'undefined') (function(){
     }).join('') + '</div>';
     S.cats.filter(function(c){ return c.apart; }).forEach(function(c){ // dépense suivie à part (Alimentation) : son total, mois par mois
       h += '<h2>' + esc(c.name) + ' par mois</h2><div class="list">' + ms.slice().reverse().map(function(x){
+        var tv = r2(x.s.byTr[c.id] || 0), sub = [x.i === CI ? 'en cours' : '', tv ? 'dont ' + fmt(tv) + ' en ticket resto' : ''].filter(Boolean).join(' · ');
         return '<button class="row" data-act="m-go" data-i="' + x.i + '"><div class="g"><div class="t" style="text-transform:capitalize">' + esc(pLabel(x.p)) + '</div>' +
-          (x.i === CI ? '<div class="s">en cours</div>' : '') + '</div><div class="a num">' + fmt(r2(x.s.by[c.id] || 0)) + '</div></button>';
+          (sub ? '<div class="s num">' + sub + '</div>' : '') + '</div><div class="a num">' + fmt(r2(x.s.by[c.id] || 0)) + '</div></button>';
       }).join('') + '</div>';
     });
     h += '<h2>Épargne placée</h2><div class="list">' + S.pots.map(function(p){
@@ -341,7 +392,11 @@ if (typeof document !== 'undefined') (function(){
     var op = opener(S);
     h += '<h2>Début du mois</h2><div class="list"><button class="row" data-act="debut"><div class="g"><div class="t">' + (op ? 'À l’encaissement : ' + esc(op.name) : 'Le 1er de chaque mois') +
       '</div><div class="s">' + (op ? 'Un nouveau mois démarre quand tu encaisses ce revenu' : 'Touche pour démarrer le mois à la paie') + '</div></div></button></div>';
-    h += '<h2>Compte</h2><div class="list"><button class="row" data-act="solde"><div class="g"><div class="t">Recaler le solde</div><div class="s">Si l’appli ne correspond plus à ta banque</div></div><div class="a num">' + fmt(stats(S, PS[CI]).bal) + '</div></button></div>';
+    var stc = stats(S, PS[CI]);
+    h += '<h2>Compte</h2><div class="list"><button class="row" data-act="solde"><div class="g"><div class="t">Recaler le solde</div><div class="s">Si l’appli ne correspond plus à ta banque</div></div><div class="a num">' + fmt(stc.bal) + '</div></button></div>';
+    h += '<h2>Ticket resto</h2><div class="list"><button class="row" data-act="tr-set"><div class="dot tr">' + (S.tr ? 'T' : '+') + '</div><div class="g"><div class="t">' + (S.tr ? 'Carte ticket resto' : 'Ajouter ma carte ticket resto') + '</div><div class="s">' +
+      (S.tr ? (S.tr.cats.length ? 'Payable en ' + esc(S.tr.cats.map(function(id){ var c = cat(id); return c ? c.name : ''; }).filter(Boolean).join(', ')) : 'Aucune catégorie payable') + (S.tr.plan ? ' · recharge ' + fmt(S.tr.plan) : '')
+            : 'Son solde à part, payé dans Alimentation') + '</div></div>' + (S.tr ? '<div class="a num">' + fmt(stc.trBal) + '</div>' : '') + '</button></div>';
     h += '<h2>Sauvegarde en ligne</h2>' + cloudCard();
     h += '<h2>Sauvegarde fichier</h2><div class="card"><p class="hint">' + (CLOUD.url ? 'En plus de la copie en ligne, tu peux exporter un fichier.' : 'Sans sauvegarde en ligne, tes données restent uniquement sur ce téléphone. Exporte-les de temps en temps pour ne rien perdre.') + '<br>Dernier export : ' +
       (S.lastExport ? new Date(S.lastExport).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' }) : 'jamais') + '</p><div class="btns"><button class="btn" data-act="export">Exporter</button><button class="btn ghost" data-act="import">Importer</button></div></div>';
@@ -387,6 +442,8 @@ if (typeof document !== 'undefined') (function(){
         '<div class="amt"><input id="f-amt" inputmode="decimal" placeholder="0,00" autocomplete="off" value="' + esc(f.amt) + '"><span>€</span></div>' +
         (cs.length ? '<div class="chips">' + cs.map(function(c){ return '<button class="chip' + (f.cat === c.id ? ' on' + tcls(f.type) : '') + '" data-act="f-cat" data-v="' + c.id + '">' + esc(c.name) + '</button>'; }).join('') + '</div>'
                    : '<p class="hint">Aucune catégorie de ce type. Crée-la d’abord dans Réglages.</p>') +
+        (f.type === 'dep' && trOk(f.cat) ? '<label class="f">Payé avec</label><div class="seg">' + [['', 'Compte courant'], ['tr', 'Ticket resto']].map(function(o){
+          return '<button data-act="f-w" data-v="' + o[0] + '" class="' + ((f.w || '') === o[0] ? 'on' : '') + '">' + o[1] + '</button>'; }).join('') + '</div>' : '') +
         '<div class="two"><div><label class="f" for="f-date">Date</label><input class="in" type="date" id="f-date" value="' + esc(f.date) + '"></div>' +
         '<div><label class="f" for="f-note">Note (facultatif)</label><input class="in" id="f-note" maxlength="60" autocomplete="off" value="' + esc(f.note) + '"></div></div>' +
         '<div class="err" id="f-err"></div><button class="btn" data-act="f-save">Enregistrer</button>' + (f.id ? '<button class="btn danger" style="margin-top:10px" data-act="f-del">Supprimer</button>' : '');
@@ -422,6 +479,24 @@ if (typeof document !== 'undefined') (function(){
       h = head('Recaler le solde') + '<p class="hint">Indique le solde réel de ton compte courant aujourd’hui. Tes opérations ne sont pas modifiées.</p>' +
         '<div class="amt"><input id="f-amt" inputmode="decimal" placeholder="0,00" autocomplete="off" value="' + esc(f.amt) + '"><span>€</span></div><div class="err" id="f-err"></div><button class="btn" data-act="f-save">Enregistrer</button>';
     }
+    if (f.kind === 'trset'){
+      var dc = S.cats.filter(function(c){ return c.type === 'dep'; });
+      h = head(S.tr ? 'Carte ticket resto' : 'Ajouter ma carte ticket resto') +
+        '<p class="hint">Un porte-monnaie à part : ce que tu paies en ticket resto compte dans tes dépenses, mais ne baisse pas ton compte courant.</p>' +
+        '<label class="f" for="f-amt">Solde actuel de la carte (€)</label><div class="amt"><input id="f-amt" inputmode="decimal" placeholder="0,00" autocomplete="off" value="' + esc(f.amt) + '"><span>€</span></div>' +
+        '<p class="hint">Tu le trouves dans l’appli Upcoop. ' + (S.tr ? 'Le modifier recale le solde sans toucher tes opérations.' : '') + '</p>' +
+        '<label class="f" for="f-plan">Recharge habituelle par mois (€, facultatif)</label><input class="in" id="f-plan" inputmode="decimal" placeholder="Vide = pas de recharge prévue" autocomplete="off" value="' + esc(f.plan) + '">' +
+        '<p class="hint">Proposée quand tu touches Recharger, et comptée dans tes revenus prévus.</p>' +
+        '<label class="f">Payable en ticket resto</label>' + (dc.length ? '<div class="chips">' + dc.map(function(c){
+          return '<button class="chip' + (f.cats.indexOf(c.id) >= 0 ? ' on tr' : '') + '" data-act="f-trcat" data-v="' + c.id + '">' + esc(c.name) + '</button>'; }).join('') + '</div>' : '<p class="hint">Aucune catégorie de dépense.</p>') +
+        '<div class="err" id="f-err"></div><button class="btn" data-act="f-save">Enregistrer</button>' + (S.tr ? '<button class="btn danger" style="margin-top:10px" data-act="f-del">Retirer la carte ticket resto</button>' : '');
+    }
+    if (f.kind === 'rech'){
+      h = head(f.id ? 'Recharge ticket resto' : 'Recharger le ticket resto') + '<p class="hint">Le montant crédité sur ta carte, tel que l’affiche l’appli Upcoop.</p>' +
+        '<div class="amt"><input id="f-amt" inputmode="decimal" placeholder="0,00" autocomplete="off" value="' + esc(f.amt) + '"><span>€</span></div>' +
+        '<label class="f" for="f-date">Date</label><input class="in" type="date" id="f-date" value="' + esc(f.date) + '">' +
+        '<div class="err" id="f-err"></div><button class="btn" data-act="f-save">Enregistrer</button>' + (f.id ? '<button class="btn danger" style="margin-top:10px" data-act="f-del">Supprimer</button>' : '');
+    }
     if (f.kind === 'cloud'){
       h = head('Sauvegarde en ligne') + '<p class="hint">Colle le lien de ton script Google de sauvegarde (il finit par <b>/exec</b>). Stash récupère alors la dernière copie de ton Drive.</p>' + cloudForm();
     }
@@ -436,7 +511,7 @@ if (typeof document !== 'undefined') (function(){
   function grab(){ // garde ce qui est tapé avant de redessiner le panneau
     var f = UI.form, g = function(id){ var e = $('#' + id); return e ? e.value : undefined; };
     if (!f) return;
-    ['amt', 'date', 'note', 'name', 'auto'].forEach(function(k){ var v = g('f-' + k); if (v !== undefined) f[k] = v; });
+    ['amt', 'date', 'note', 'name', 'auto', 'plan'].forEach(function(k){ var v = g('f-' + k); if (v !== undefined) f[k] = v; });
     var fx = $('#f-fixed'); if (fx) f.fixed = fx.checked;
     var fa = $('#f-apart'); if (fa) f.apart = fa.checked;
     var fp = $('#f-pot'); if (fp) f.pot = fp.value;
@@ -454,6 +529,7 @@ if (typeof document !== 'undefined') (function(){
       if (!t){ t = { id: uid() }; S.tx.push(t); }
       else if (t.type === 'ep') potAdd(t.pot, -t.amt);
       t.date = f.date; t.amt = a; t.type = f.type; t.cat = f.cat; t.note = (f.note || '').trim();
+      if (f.type === 'dep' && f.w === 'tr' && trOk(f.cat)) t.w = 'tr'; else delete t.w;
       t.pot = f.type === 'ep' ? (cat(f.cat).pot || '') : '';
       if (t.type === 'ep') potAdd(t.pot, a);
       var n0 = PS.length; sync({ date: f.date });
@@ -488,12 +564,36 @@ if (typeof document !== 'undefined') (function(){
       toast('Solde recalé');
     } else if (f.kind === 'debut'){
       S.cats.forEach(function(c){ c.opens = c.type === 'rev' && c.id === f.cat; if (c.opens) c.auto = 0; }); UI.i = -1;
+    } else if (f.kind === 'trset'){
+      if (isNaN(a)) return fail('Indique le solde de ta carte, par exemple 54,20.');
+      var pl = String(f.plan == null ? '' : f.plan).trim() === '' ? 0 : parseAmt(f.plan);
+      if (!(pl >= 0)) return fail('Recharge habituelle invalide.');
+      if (!S.tr){ S.tr = { anchor: { date: TODAY, amount: a }, plan: pl, rech: [], cats: f.cats.slice() }; toast('Carte ticket resto ajoutée'); }
+      else {
+        var now = stats(S, PS[CI]).trBal;
+        if (a !== now){ S.tr.anchor.amount = r2(S.tr.anchor.amount + (a - now)); } // recalage, comme pour le compte courant
+        S.tr.plan = pl; S.tr.cats = f.cats.slice(); // les repas déjà payés en ticket resto le restent, même si on retire la catégorie
+        toast('Ticket resto enregistré');
+      }
+    } else if (f.kind === 'rech'){
+      if (!(a > 0)) return fail('Indique un montant supérieur à 0.');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(f.date)) return fail('Choisis une date.');
+      var x = f.id ? S.tr.rech.filter(function(y){ return y.id === f.id; })[0] : null;
+      if (!x){ x = { id: uid() }; S.tr.rech.push(x); }
+      x.date = f.date; x.amt = a;
+      if (!f.id) S.tr.last = a;
+      sync({ date: f.date }); toast(f.id ? 'Recharge modifiée' : 'Ticket resto rechargé');
     }
     save(); closeSheet(); render();
   }
   function delForm(){
     var f = UI.form;
-    if (f.kind === 'tx'){ S.tx.forEach(function(x){ if (x.id === f.id && x.type === 'ep') potAdd(x.pot, -x.amt); }); S.tx = S.tx.filter(function(x){ return x.id !== f.id; }); }
+    if (f.kind === 'rech') S.tr.rech = S.tr.rech.filter(function(x){ return x.id !== f.id; });
+    else if (f.kind === 'trset'){
+      if (!confirm('Retirer la carte ticket resto ? Ses recharges sont effacées. Les repas déjà payés en ticket resto restent dans tes dépenses, sans toucher ton compte courant.')) return;
+      delete S.tr;
+    }
+    else if (f.kind === 'tx'){ S.tx.forEach(function(x){ if (x.id === f.id && x.type === 'ep') potAdd(x.pot, -x.amt); }); S.tx = S.tx.filter(function(x){ return x.id !== f.id; }); }
     else if (f.kind === 'pot') S.pots = S.pots.filter(function(x){ return x.id !== f.id; });
     else if (f.kind === 'cat'){
       var n = S.tx.filter(function(x){ return x.cat === f.id; }).length;
@@ -676,12 +776,12 @@ if (typeof document !== 'undefined') (function(){
     else if (act === 'm-go'){ UI.i = +d.i; UI.tab = 'mois'; render(); window.scrollTo(0, 0); }
     else if (act === 'add'){
       var c = d.cat ? cat(d.cat) : null;
-      UI.form = { kind: 'tx', type: c ? c.type : 'dep', cat: c ? c.id : '', amt: c && c.fixed ? plain(c.plan) : '', date: defDate(), note: '' };
+      UI.form = { kind: 'tx', type: c ? c.type : 'dep', cat: c ? c.id : '', amt: c && c.fixed ? plain(c.plan) : '', date: defDate(), note: '', w: '' };
       openSheet(); if (!UI.form.amt) setTimeout(function(){ var i = $('#f-amt'); if (i) i.focus(); }, 260);
     }
     else if (act === 'edit'){
       var t = S.tx.filter(function(x){ return x.id === d.id; })[0]; if (!t) return;
-      UI.form = { kind: 'tx', id: t.id, type: t.type, cat: t.cat, amt: plain(t.amt), date: t.date, note: t.note || '' }; openSheet();
+      UI.form = { kind: 'tx', id: t.id, type: t.type, cat: t.cat, amt: plain(t.amt), date: t.date, note: t.note || '', w: t.w || '' }; openSheet();
     }
     else if (act === 'quick'){
       var q = cat(d.cat); if (!q) return;
@@ -707,9 +807,26 @@ if (typeof document !== 'undefined') (function(){
     else if (act === 'f-type'){ grab(); if (UI.form.type !== d.v){ UI.form.type = d.v; if (UI.form.kind === 'tx') UI.form.cat = ''; else if (d.v === 'ep' && !pot(UI.form.pot)) UI.form.pot = S.pots[0] ? S.pots[0].id : ''; } renderSheet(); }
     else if (act === 'f-cat'){ grab(); UI.form.cat = d.v; renderSheet(); }
     else if (act === 'f-disp'){ grab(); UI.form.disp = d.v; renderSheet(); }
+    else if (act === 'f-w'){ grab(); UI.form.w = d.v; renderSheet(); }
+    else if (act === 'f-trcat'){ grab(); var ci = UI.form.cats.indexOf(d.v); if (ci >= 0) UI.form.cats.splice(ci, 1); else UI.form.cats.push(d.v); renderSheet(); }
+    else if (act === 'tr-set'){
+      var al = S.cats.filter(function(c){ return c.type === 'dep' && (c.apart || /^alimentation$/i.test(String(c.name).trim())); })[0];
+      UI.form = S.tr ? { kind: 'trset', amt: plain(stats(S, PS[CI]).trBal) || '0', plan: plain(S.tr.plan), cats: S.tr.cats.slice() }
+                     : { kind: 'trset', amt: '', plan: '', cats: al ? [al.id] : [] };
+      openSheet(); if (!S.tr) setTimeout(function(){ var i = $('#f-amt'); if (i) i.focus(); }, 260);
+    }
+    else if (act === 'tr-rech'){
+      if (!S.tr) return;
+      UI.form = { kind: 'rech', amt: plain(S.tr.plan || S.tr.last || 0), date: defDate() };
+      openSheet(); if (!UI.form.amt) setTimeout(function(){ var i = $('#f-amt'); if (i) i.focus(); }, 260);
+    }
+    else if (act === 'rech-edit'){
+      var rx = S.tr ? S.tr.rech.filter(function(x){ return x.id === d.id; })[0] : null; if (!rx) return;
+      UI.form = { kind: 'rech', id: rx.id, amt: plain(rx.amt), date: rx.date }; openSheet();
+    }
     else if (act === 'reorder'){ UI.reorder = !UI.reorder; render(); window.scrollTo(0, 0); }
     else if (act === 'mv'){ if (moveCat(S, d.id, +d.d)){ save(); render(); } }
-    else if (act === 'box-pay') boxPay(d.cat);
+    else if (act === 'box-pay') boxPay(d.cat, d.w);
     else if (act === 'f-save') saveForm();
     else if (act === 'f-del') delForm();
     else if (act === 'close') closeSheet();
@@ -717,8 +834,9 @@ if (typeof document !== 'undefined') (function(){
     else if (act === 'import'){ $('#file').value = ''; $('#file').click(); }
     else if (act === 'reset-tx'){
       var nt = S.tx.length;
-      if (!confirm('Effacer ' + (nt > 1 ? 'les ' + nt + ' opérations' : nt ? 'l’opération' : 'les opérations') + ' ? Tes catégories, montants prévus, placements et ton solde actuel sont conservés.')) return;
+      if (!confirm('Effacer ' + (nt > 1 ? 'les ' + nt + ' opérations' : nt ? 'l’opération' : 'les opérations') + ' ? Tes catégories, montants prévus, placements et ton solde actuel' + (S.tr ? ' (compte et ticket resto)' : '') + ' sont conservés.')) return;
       var keep = stats(S, PS[CI]).bal; // le solde affiché aujourd'hui devient le nouveau point de départ
+      if (S.tr){ S.tr.anchor = { date: TODAY, amount: stats(S, PS[CI]).trBal }; S.tr.rech = []; } // idem pour le ticket resto
       S.tx = []; S.anchor = { date: TODAY, amount: keep };
       S.cats.forEach(function(c){ delete c.autoLast; if (c.auto) c.autoFrom = TODAY; });
       UI.i = -1; UI.tab = 'mois'; save(); render(); window.scrollTo(0, 0); toast('Opérations effacées');
