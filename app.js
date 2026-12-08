@@ -1,6 +1,6 @@
 'use strict';
 /* Stash — budget mensuel. Données stockées uniquement sur l'appareil (localStorage). */
-var KEY = 'stash.v1', VERSION = '1.7';
+var KEY = 'stash.v1', VERSION = '1.7.1';
 
 /* ---------- calculs (purs) ---------- */
 function r2(n){ return Math.round((n + Number.EPSILON) * 100) / 100; }
@@ -239,12 +239,10 @@ if (typeof document !== 'undefined') (function(){
       (UI.i >= CI ? '<div><span>Fin de mois estimée</span><b class="' + (st.proj < 0 ? 'neg' : '') + '">' + fmt(st.proj) + '</b></div>'
                        : '<div><span>Écart au budget</span><b class="' + (st.pDep - st.dep < 0 ? 'neg' : 'pos') + '">' + fmt(st.pDep - st.dep) + '</b></div>') +
       '</div></div>';
-    var over = st.dep > st.pDep && st.pDep > 0;
+    // cartes Dépenses / Revenus : juste le réel du mois (les montants « prévus » ne sont plus affichés ici)
     var dont = function(v){ return v > 0 ? '<small class="dont">dont ' + fmt(v) + ' en ticket resto</small>' : ''; };
-    h += '<div class="duo num"><div class="card"><div class="lbl">Dépenses</div><b>' + fmt(st.dep) + '</b><small>sur ' + fmt(st.pDep) + ' prévus</small>' +
-      '<div class="bar"><i class="' + (over ? 'over' : '') + '" style="width:' + pct(st.dep, st.pDep) + '%"></i></div>' + dont(st.trOut) + '</div>' +
-      '<div class="card"><div class="lbl">Revenus</div><b>' + fmt(st.rev) + '</b><small>sur ' + fmt(st.pRev) + ' prévus</small>' +
-      '<div class="bar"><i class="rev" style="width:' + pct(st.rev, st.pRev) + '%"></i></div>' + dont(st.trIn) + '</div></div>';
+    h += '<div class="duo num"><div class="card"><div class="lbl">Dépenses</div><b>' + fmt(st.dep) + '</b>' + dont(st.trOut) + '</div>' +
+      '<div class="card"><div class="lbl">Revenus</div><b>' + fmt(st.rev) + '</b>' + dont(st.trIn) + '</div></div>';
 
     var bx = S.cats.filter(function(c){ return groupOf(c) === 'box'; });
     if (bx.length) h += '<div class="duo">' + bx.map(function(c){ return boxCard(c, st, cur); }).join('') + '</div>';
@@ -486,7 +484,7 @@ if (typeof document !== 'undefined') (function(){
         '<label class="f" for="f-amt">Solde actuel de la carte (€)</label><div class="amt"><input id="f-amt" inputmode="decimal" placeholder="0,00" autocomplete="off" value="' + esc(f.amt) + '"><span>€</span></div>' +
         '<p class="hint">Tu le trouves dans l’appli Upcoop. ' + (S.tr ? 'Le modifier recale le solde sans toucher tes opérations.' : '') + '</p>' +
         '<label class="f" for="f-plan">Recharge habituelle par mois (€, facultatif)</label><input class="in" id="f-plan" inputmode="decimal" placeholder="Vide = pas de recharge prévue" autocomplete="off" value="' + esc(f.plan) + '">' +
-        '<p class="hint">Proposée quand tu touches Recharger, et comptée dans tes revenus prévus.</p>' +
+        '<p class="hint">Proposée quand tu touches Recharger. Une recharge s’ajoute à tes revenus du mois.</p>' +
         '<label class="f">Payable en ticket resto</label>' + (dc.length ? '<div class="chips">' + dc.map(function(c){
           return '<button class="chip' + (f.cats.indexOf(c.id) >= 0 ? ' on tr' : '') + '" data-act="f-trcat" data-v="' + c.id + '">' + esc(c.name) + '</button>'; }).join('') + '</div>' : '<p class="hint">Aucune catégorie de dépense.</p>') +
         '<div class="err" id="f-err"></div><button class="btn" data-act="f-save">Enregistrer</button>' + (S.tr ? '<button class="btn danger" style="margin-top:10px" data-act="f-del">Retirer la carte ticket resto</button>' : '');
